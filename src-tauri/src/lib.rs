@@ -141,20 +141,76 @@ async fn get_machine_id(app: AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 async fn request_auth(machine_id: String) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-    
-    let res = client
-        .post("https://auth.lkhotrich.kdns.fr/api/auth")
-        .json(&serde_json::json!({ "machine_id": machine_id }))
-        .send()
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-    
-    let body = res.text().await.map_err(|e| format!("Failed to read response: {}", e))?;
-    Ok(body)
+    let endpoints = [
+        "https://auth.lkhotrich.kdns.fr/api/auth",
+        "https://vpn-auth-server.narci-ltc.workers.dev/api/auth",
+    ];
+
+    let mut candidate_proxies: Vec<Option<String>> = vec![None]; // Direct attempt first
+
+    if let Ok(p) = std::env::var("https_proxy")
+        .or_else(|_| std::env::var("http_proxy"))
+        .or_else(|_| std::env::var("all_proxy"))
+        .or_else(|_| std::env::var("HTTPS_PROXY"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+    {
+        if !p.is_empty() && !candidate_proxies.contains(&Some(p.clone())) {
+            candidate_proxies.push(Some(p));
+        }
+    }
+
+    // Common local proxy ports (Clash 7890, v2ray 10808/10809, Surge 6152)
+    for port in [7890, 10808, 10809, 6152] {
+        let p = format!("http://127.0.0.1:{}", port);
+        if !candidate_proxies.contains(&Some(p.clone())) {
+            candidate_proxies.push(Some(p));
+        }
+    }
+
+    let mut last_err = String::from("No auth endpoints responded");
+
+    for proxy_opt in &candidate_proxies {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(8));
+
+        if let Some(proxy_str) = proxy_opt {
+            if let Ok(proxy) = reqwest::Proxy::all(proxy_str) {
+                builder = builder.proxy(proxy);
+            } else {
+                continue;
+            }
+        }
+
+        let Ok(client) = builder.build() else { continue };
+
+        for url in &endpoints {
+            match client
+                .post(*url)
+                .header("User-Agent", "Mozilla/5.0 NarcissusAura")
+                .json(&serde_json::json!({ "machine_id": machine_id }))
+                .send()
+                .await
+            {
+                Ok(res) => {
+                    if res.status().is_success() {
+                        if let Ok(body) = res.text().await {
+                            if body.contains("\"token\"") || body.contains("\"success\"") {
+                                log::info!("[request_auth] Success via {} (proxy: {:?})", url, proxy_opt);
+                                return Ok(body);
+                            }
+                        }
+                    } else {
+                        last_err = format!("{} returned HTTP {}", url, res.status());
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("{} failed: {}", url, e);
+                }
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]

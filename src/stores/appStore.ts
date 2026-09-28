@@ -921,13 +921,57 @@ export const useAppStore = create<AppStore>((set, get) => ({
           }
         } catch (reqErr: any) {
           lastError = reqErr;
-          console.warn(`[checkAuth] Auth request attempt ${attempt + 1} failed:`, reqErr?.message || reqErr);
+          const errMsg = typeof reqErr === 'string' ? reqErr : (reqErr?.message || String(reqErr));
+          console.warn(`[checkAuth] Rust request_auth attempt ${attempt + 1} failed:`, errMsg);
+
+          // Secondary fallback: Try WebView fetch (uses macOS / OS native network stack and system proxy)
+          try {
+            const urls = [
+              "https://auth.lkhotrich.kdns.fr/api/auth",
+              "https://vpn-auth-server.narci-ltc.workers.dev/api/auth",
+            ];
+            for (const url of urls) {
+              const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ machine_id: mId }),
+              });
+              if (res.ok) {
+                const data = await res.json();
+                console.log('[checkAuth] WebView fetch fallback success from', url);
+                if (data && data.success && data.authorized && data.token) {
+                  localStorage.setItem('vpn_auth_token', data.token);
+                  const payload = await verifyJWT(data.token);
+                  const resUrl = payload?.residential_sub_url;
+                  const effectiveResUrl = (typeof resUrl === 'string' && resUrl.trim().length > 0) ? resUrl.trim() : null;
+
+                  set({
+                    isAuthorized: true,
+                    authDisplayText: data.display_text || null,
+                    residentialSubUrl: effectiveResUrl,
+                  });
+                  if (get().activeTab === 'residential' && !effectiveResUrl) {
+                    set({ activeTab: 'dashboard' });
+                  }
+                  if (payload) get().applyCustomSubscription(payload.custom_sub_url || '');
+                  if (effectiveResUrl) {
+                    get().loadResidentialNodes().catch(console.error);
+                  }
+                  return true;
+                }
+              }
+            }
+          } catch (fetchErr) {
+            console.warn('[checkAuth] WebView fetch fallback also failed:', fetchErr);
+          }
+
           if (attempt < 2) {
-            await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
+            await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
           }
         }
       }
-      throw new Error(`CF Worker unreachable after 3 attempts: ${lastError?.message || 'unknown error'}`);
+      const errDetail = typeof lastError === 'string' ? lastError : (lastError?.message || String(lastError));
+      throw new Error(`CF Worker unreachable after 3 attempts: ${errDetail}`);
     } catch (e: any) {
       console.error('Auth Check Failed', e);
       const errMsg = e?.message || String(e);

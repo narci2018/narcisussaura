@@ -110,9 +110,21 @@ jobs:
             src-tauri/target/release/bundle/msi/*.msi
 
   build-macos:
-    name: Build macOS Apple Silicon (arm64)
+    name: Build macOS (${{ matrix.arch_label }})
     runs-on: macos-14
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+            arch_label: Apple Silicon arm64
+            artifact_name: macos-arm64-dmg
+          - target: x86_64-apple-darwin
+            arch: amd64
+            arch_label: Intel x64
+            artifact_name: macos-x64-dmg
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -131,7 +143,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.target }}
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -139,11 +151,11 @@ jobs:
       - name: Download macOS Core Binaries
         run: |
           mkdir -p src-tauri/binaries/rules
-          curl -sL "https://github.com/SagerNet/sing-box/releases/download/v1.14.0/sing-box-1.14.0-darwin-arm64.tar.gz" -o sing-box.tar.gz
+          curl -sL --retry 4 --retry-delay 5 --fail "https://github.com/SagerNet/sing-box/releases/download/v1.14.0/sing-box-1.14.0-darwin-${{ matrix.arch }}.tar.gz" -o sing-box.tar.gz
           tar -xzf sing-box.tar.gz
           cp sing-box-*/sing-box src-tauri/binaries/sing-box
           chmod +x src-tauri/binaries/sing-box
-          curl -sL "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo-darwin-arm64-v1.19.31.gz" -o mihomo.gz
+          curl -sL --retry 4 --retry-delay 5 --fail "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.31/mihomo-darwin-${{ matrix.arch }}-v1.19.31.gz" -o mihomo.gz
           gzip -d mihomo.gz
           mv mihomo src-tauri/binaries/mihomo
           chmod +x src-tauri/binaries/mihomo
@@ -155,13 +167,13 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: "true"
           RUSTC_WRAPPER: "sccache"
-        run: pnpm tauri build --target aarch64-apple-darwin
+        run: pnpm tauri build --target ${{ matrix.target }}
 
       - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: macos-arm64-dmg
-          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          name: ${{ matrix.artifact_name }}
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
 
   build-android:
     name: Build Android APK (arm64)
@@ -331,5 +343,6 @@ jobs:
             windows-installer/**/*.exe
             windows-installer/**/*.msi
             macos-arm64-dmg/*.dmg
+            macos-x64-dmg/*.dmg
             android-apk/**/*.apk
           generate_release_notes: true

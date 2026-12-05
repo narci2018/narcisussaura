@@ -50,6 +50,8 @@ export const api = {
   
   getMachineId: () => invoke<string>('get_machine_id'),
   requestAuth: (machineId: string) => invoke<string>('request_auth', { machineId }),
+  reportRequestStats: (machineId: string, counts: Record<string, number>) =>
+    invoke<string>('report_request_stats', { machineId, counts }),
 
   getSettings: () => invoke<AppSettings>('get_settings'),
   saveSettings: (settings: AppSettings) => invoke<void>('save_settings', { newSettings: settings }),

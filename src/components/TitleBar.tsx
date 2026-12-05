@@ -57,7 +57,13 @@ export const TitleBar: React.FC<TitleBarProps> = ({ onSwitchToSimple }) => {
     }
   };
 
-  const handleClose = () => {
+  const handleClose = async () => {
+    try {
+      await Promise.race([
+        useAppStore.getState().flushRequestStats(),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
+    } catch {}
     api.closeWindow().catch(console.error);
   };
 

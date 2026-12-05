@@ -139,11 +139,11 @@ async fn get_machine_id(app: AppHandle) -> Result<String, String> {
     }
 }
 
-#[tauri::command]
-async fn request_auth(machine_id: String) -> Result<String, String> {
-    let endpoints = [
-        "https://auth.lkhotrich.kdns.fr/api/auth",
-        "https://vpn-auth-server.narci-ltc.workers.dev/api/auth",
+/// Post JSON payload to the CF Worker endpoints with direct + local proxy fallback.
+async fn post_cf_worker_with_fallback(path: &str, payload: &serde_json::Value) -> Result<String, String> {
+    let base_urls = [
+        "https://auth.lkhotrich.kdns.fr",
+        "https://vpn-auth-server.narci-ltc.workers.dev",
     ];
 
     let mut candidate_proxies: Vec<Option<String>> = vec![None]; // Direct attempt first
@@ -183,11 +183,12 @@ async fn request_auth(machine_id: String) -> Result<String, String> {
 
         let Ok(client) = builder.build() else { continue };
 
-        for url in &endpoints {
+        for base in &base_urls {
+            let url = format!("{}{}", base, path);
             match client
-                .post(*url)
+                .post(&url)
                 .header("User-Agent", "Mozilla/5.0 NarcissusAura")
-                .json(&serde_json::json!({ "machine_id": machine_id }))
+                .json(payload)
                 .send()
                 .await
             {
@@ -195,7 +196,7 @@ async fn request_auth(machine_id: String) -> Result<String, String> {
                     if res.status().is_success() {
                         if let Ok(body) = res.text().await {
                             if body.contains("\"token\"") || body.contains("\"success\"") {
-                                log::info!("[request_auth] Success via {} (proxy: {:?})", url, proxy_opt);
+                                log::info!("[cf_worker] {} success via {} (proxy: {:?})", path, url, proxy_opt);
                                 return Ok(body);
                             }
                         }
@@ -211,6 +212,26 @@ async fn request_auth(machine_id: String) -> Result<String, String> {
     }
 
     Err(last_err)
+}
+
+#[tauri::command]
+async fn request_auth(machine_id: String) -> Result<String, String> {
+    post_cf_worker_with_fallback("/api/auth", &serde_json::json!({ "machine_id": machine_id })).await
+}
+
+#[tauri::command]
+async fn report_request_stats(
+    machine_id: String,
+    counts: std::collections::HashMap<String, u64>,
+) -> Result<String, String> {
+    post_cf_worker_with_fallback(
+        "/api/stats/report",
+        &serde_json::json!({
+            "machine_id": machine_id,
+            "counts": counts,
+        }),
+    )
+    .await
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -909,6 +930,7 @@ pub fn run() {
             get_crash_report,
             get_full_logs,
             request_auth,
+            report_request_stats,
             get_connection_status,
             get_connected_node,
             connect,

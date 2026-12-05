@@ -343,36 +343,11 @@ export default {
           return Response.json({ success: false, authorized: false, message: "Missing machine_id" }, { headers: corsHeaders });
         }
 
-        const [existingUserData, statsRaw] = await Promise.all([
-          env.AUTH_DB.get(machineId, "json"),
-          env.AUTH_DB.get("stats:" + machineId, "json"),
-        ]);
-        let userData = existingUserData;
-
-        const todayStr = getTodayDateStr();
-        const prevToday = (statsRaw && statsRaw.date === todayStr) ? (Number(statsRaw.today) || 0) : 0;
-        const prevTotal = statsRaw ? (Number(statsRaw.total) || 0) : 0;
-        const nextStats = {
-          date: todayStr,
-          today: prevToday + 1,
-          total: prevTotal + 1,
-        };
+        let userData = await env.AUTH_DB.get(machineId, "json");
 
         if (!userData) {
           userData = { authorized: false, status: "pending", display_text: "", last_seen: Date.now() };
-          await Promise.all([
-            env.AUTH_DB.put(machineId, JSON.stringify(userData)),
-            env.AUTH_DB.put("stats:" + machineId, JSON.stringify(nextStats)),
-          ]);
-        } else {
-          // NEVER write back the auth record here. KV is eventually consistent:
-          // a stale edge reading an old "pending" copy and writing it back would
-          // silently destroy a fresh admin approval (lost update).
-          // Track last_seen and request stats in separate keys instead.
-          await Promise.all([
-            env.AUTH_DB.put("seen:" + machineId, String(Date.now())),
-            env.AUTH_DB.put("stats:" + machineId, JSON.stringify(nextStats)),
-          ]);
+          await env.AUTH_DB.put(machineId, JSON.stringify(userData));
         }
 
         if (!userData.authorized) {
@@ -412,6 +387,62 @@ export default {
           token: token
         }, { headers: corsHeaders });
 
+      } catch (e) {
+        return Response.json({ success: false, message: e.toString() }, { status: 400, headers: corsHeaders });
+      }
+    }
+
+    // ==========================================
+    // 1.5 客户端批量上报请求次数 (重启/关闭时触发，减少 KV 写次数)
+    // ==========================================
+    if (url.pathname === "/api/stats/report" && request.method === "POST") {
+      try {
+        const rawText = await request.text();
+        const body = JSON.parse(rawText);
+        const machineId = body.machine_id;
+        const counts = body.counts;
+
+        if (!machineId || !counts || typeof counts !== "object") {
+          return Response.json({ success: false, message: "Invalid payload" }, { status: 400, headers: corsHeaders });
+        }
+
+        let addedTotal = 0;
+        const todayStr = getTodayDateStr();
+        let addedToday = 0;
+
+        for (const [dateKey, rawVal] of Object.entries(counts)) {
+          const n = Math.floor(Number(rawVal) || 0);
+          if (n > 0) {
+            addedTotal += n;
+            if (dateKey === todayStr) {
+              addedToday += n;
+            }
+          }
+        }
+
+        if (addedTotal <= 0) {
+          return Response.json({ success: true, skipped: true }, { headers: corsHeaders });
+        }
+
+        const statsRaw = await env.AUTH_DB.get("stats:" + machineId, "json");
+        const prevToday = (statsRaw && statsRaw.date === todayStr) ? (Number(statsRaw.today) || 0) : 0;
+        const prevTotal = statsRaw ? (Number(statsRaw.total) || 0) : 0;
+        const nextStats = {
+          date: todayStr,
+          today: prevToday + addedToday,
+          total: prevTotal + addedTotal,
+        };
+
+        await Promise.all([
+          env.AUTH_DB.put("seen:" + machineId, String(Date.now())),
+          env.AUTH_DB.put("stats:" + machineId, JSON.stringify(nextStats)),
+        ]);
+
+        return Response.json({
+          success: true,
+          today_requests: nextStats.today,
+          total_requests: nextStats.total,
+        }, { headers: corsHeaders });
       } catch (e) {
         return Response.json({ success: false, message: e.toString() }, { status: 400, headers: corsHeaders });
       }

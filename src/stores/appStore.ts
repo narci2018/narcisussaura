@@ -113,6 +113,8 @@ interface AppStore {
   updateSubscription: (id: string) => Promise<void>;
   autoRefreshDefault: () => Promise<void>;
   checkAuth: (forceRemote?: boolean) => Promise<boolean>;
+  flushRequestStats: () => Promise<void>;
+  flushRequestStatsBeacon: () => void;
   testLatency: (id: string) => Promise<void>;
   testSpeed: (id: string) => Promise<void>;
   testAllNodes: () => Promise<void>;
@@ -134,6 +136,59 @@ interface AppStore {
   startDeepInspection: (nodes: UnifiedNode[]) => Promise<void>;
 }
 const JWT_SECRET = "NARCISSUS_AURA_SUPER_SECRET_KEY_2026";
+const DAILY_COUNTS_KEY = "vpn_daily_request_counts";
+let isFlushingStats = false;
+
+function getBeijingDateStr(): string {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function readPendingCounts(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(DAILY_COUNTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const n = Math.floor(Number(v) || 0);
+      if (n > 0) clean[k] = n;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function writePendingCounts(counts: Record<string, number>) {
+  try {
+    if (Object.keys(counts).length === 0) {
+      localStorage.removeItem(DAILY_COUNTS_KEY);
+    } else {
+      localStorage.setItem(DAILY_COUNTS_KEY, JSON.stringify(counts));
+    }
+  } catch {}
+}
+
+function recordDailyRequest() {
+  const today = getBeijingDateStr();
+  const counts = readPendingCounts();
+  counts[today] = (counts[today] || 0) + 1;
+  writePendingCounts(counts);
+}
+
+function subtractReportedCounts(reported: Record<string, number>) {
+  const current = readPendingCounts();
+  for (const [dateKey, sentVal] of Object.entries(reported)) {
+    const remaining = (current[dateKey] || 0) - sentVal;
+    if (remaining > 0) {
+      current[dateKey] = remaining;
+    } else {
+      delete current[dateKey];
+    }
+  }
+  writePendingCounts(current);
+}
 
 async function verifyJWT(token: string) {
   try {
@@ -411,6 +466,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         console.error('[init] checkAuth failed:', e);
         return false;
       });
+
+      // Flush any locally accumulated daily request counts on app startup/restart
+      get().flushRequestStats().catch(console.error);
 
       // Only auto refresh subscription if auth succeeded
       if (authOk) {
@@ -815,8 +873,79 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
   },
 
+  flushRequestStats: async () => {
+    if (isFlushingStats) return;
+    const counts = readPendingCounts();
+    if (Object.keys(counts).length === 0) return;
+
+    let mId = get().machineId;
+    if (!mId) {
+      try {
+        mId = await api.getMachineId();
+        set({ machineId: mId });
+      } catch {
+        return;
+      }
+    }
+    if (!mId) return;
+
+    isFlushingStats = true;
+    try {
+      const rawBody = await api.reportRequestStats(mId, counts);
+      const data = JSON.parse(rawBody);
+      if (data && data.success) {
+        subtractReportedCounts(counts);
+        return;
+      }
+    } catch (rustErr) {
+      // Fallback via WebView fetch (uses OS proxy/network stack)
+      const urls = [
+        "https://auth.lkhotrich.kdns.fr/api/stats/report",
+        "https://vpn-auth-server.narci-ltc.workers.dev/api/stats/report",
+      ];
+      for (const url of urls) {
+        try {
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+            body: JSON.stringify({ machine_id: mId, counts }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.success) {
+              subtractReportedCounts(counts);
+              return;
+            }
+          }
+        } catch {}
+      }
+      console.warn('[flushRequestStats] Failed to report stats, will retry next restart/close:', rustErr);
+    } finally {
+      isFlushingStats = false;
+    }
+  },
+
+  flushRequestStatsBeacon: () => {
+    const counts = readPendingCounts();
+    if (Object.keys(counts).length === 0) return;
+    const mId = get().machineId;
+    if (!mId || typeof navigator === 'undefined' || !navigator.sendBeacon) return;
+
+    try {
+      const payload = JSON.stringify({ machine_id: mId, counts });
+      const ok = navigator.sendBeacon(
+        "https://auth.lkhotrich.kdns.fr/api/stats/report",
+        new Blob([payload], { type: "text/plain;charset=UTF-8" })
+      );
+      if (ok) {
+        subtractReportedCounts(counts);
+      }
+    } catch {}
+  },
+
   checkAuth: async (forceRemote = false) => {
     try {
+      recordDailyRequest();
       // 1. Get machine ID (retry on Android in case VpnInitProvider hasn't run yet)
       let mId = get().machineId;
       if (!mId) {

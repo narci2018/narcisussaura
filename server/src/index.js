@@ -1,6 +1,11 @@
 const ADMIN_PASSWORD = "admin"; // 管理员密码
 const JWT_SECRET = "NARCISSUS_AURA_SUPER_SECRET_KEY_2026"; // 签名密钥
 
+// 获取北京时间 (UTC+8) 当天日期字符串 YYYY-MM-DD
+function getTodayDateStr() {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
 // Base64URL 编码辅助函数
 function btoaUrl(str) {
   return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
@@ -72,6 +77,8 @@ const ADMIN_HTML = `
                             <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">状态</th>
                             <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">显示文本</th>
                             <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">住宅IP订阅</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">当天请求次数</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">累计请求次数</th>
                             <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">到期时间</th>
                             <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">最后活跃</th>
                             <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">操作</th>
@@ -89,6 +96,12 @@ const ADMIN_HTML = `
                                 <span v-if="device.residential_sub_url && device.residential_sub_url.trim() !== ''" class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">已启用</span>
                                 <span v-else class="px-2 py-0.5 rounded bg-gray-100 text-gray-400 border border-gray-200">已隐藏</span>
                             </td>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm font-mono tabular-nums text-gray-900">
+                                {{ (device.today_requests || 0).toLocaleString() }}
+                            </td>
+                            <td class="px-6 py-4 whitespace-nowrap text-sm font-mono tabular-nums text-gray-700">
+                                {{ (device.total_requests || 0).toLocaleString() }}
+                            </td>
                             <td class="px-6 py-4 whitespace-nowrap text-sm font-medium" :class="getExpiryClass(device.expires_at)">
                                 {{ formatExpires(device.expires_at, device.authorized) }}
                             </td>
@@ -99,7 +112,7 @@ const ADMIN_HTML = `
                             </td>
                         </tr>
                         <tr v-if="devices.length === 0">
-                            <td colspan="7" class="px-6 py-10 text-center text-gray-500">暂无任何设备记录</td>
+                            <td colspan="9" class="px-6 py-10 text-center text-gray-500">暂无任何设备记录</td>
                         </tr>
                     </tbody>
                 </table>
@@ -330,17 +343,36 @@ export default {
           return Response.json({ success: false, authorized: false, message: "Missing machine_id" }, { headers: corsHeaders });
         }
 
-        let userData = await env.AUTH_DB.get(machineId, "json");
+        const [existingUserData, statsRaw] = await Promise.all([
+          env.AUTH_DB.get(machineId, "json"),
+          env.AUTH_DB.get("stats:" + machineId, "json"),
+        ]);
+        let userData = existingUserData;
+
+        const todayStr = getTodayDateStr();
+        const prevToday = (statsRaw && statsRaw.date === todayStr) ? (Number(statsRaw.today) || 0) : 0;
+        const prevTotal = statsRaw ? (Number(statsRaw.total) || 0) : 0;
+        const nextStats = {
+          date: todayStr,
+          today: prevToday + 1,
+          total: prevTotal + 1,
+        };
 
         if (!userData) {
           userData = { authorized: false, status: "pending", display_text: "", last_seen: Date.now() };
-          await env.AUTH_DB.put(machineId, JSON.stringify(userData));
+          await Promise.all([
+            env.AUTH_DB.put(machineId, JSON.stringify(userData)),
+            env.AUTH_DB.put("stats:" + machineId, JSON.stringify(nextStats)),
+          ]);
         } else {
           // NEVER write back the auth record here. KV is eventually consistent:
           // a stale edge reading an old "pending" copy and writing it back would
           // silently destroy a fresh admin approval (lost update).
-          // Track last_seen in a separate key instead.
-          await env.AUTH_DB.put("seen:" + machineId, String(Date.now()));
+          // Track last_seen and request stats in separate keys instead.
+          await Promise.all([
+            env.AUTH_DB.put("seen:" + machineId, String(Date.now())),
+            env.AUTH_DB.put("stats:" + machineId, JSON.stringify(nextStats)),
+          ]);
         }
 
         if (!userData.authorized) {
@@ -409,17 +441,30 @@ export default {
 
         if (url.pathname === "/api/admin/list") {
           const listInfo = await env.AUTH_DB.list();
+          const todayStr = getTodayDateStr();
           const devices = [];
           for (const key of listInfo.keys) {
-            if (key.name.startsWith("seen:")) continue;
-            const val = await env.AUTH_DB.get(key.name, "json");
+            if (key.name.startsWith("seen:") || key.name.startsWith("stats:")) continue;
+            const [val, seenRaw, statsVal] = await Promise.all([
+              env.AUTH_DB.get(key.name, "json"),
+              env.AUTH_DB.get("seen:" + key.name),
+              env.AUTH_DB.get("stats:" + key.name, "json"),
+            ]);
             if (val) {
               const resUrl = (val.residential_sub_url !== undefined && val.residential_sub_url !== null)
                 ? val.residential_sub_url
                 : defaultResUrl;
-              const seenRaw = await env.AUTH_DB.get("seen:" + key.name);
               const seenTs = Number(seenRaw) || 0;
-              devices.push({ machine_id: key.name, ...val, last_seen: Math.max(val.last_seen || 0, seenTs), residential_sub_url: resUrl });
+              const todayRequests = (statsVal && statsVal.date === todayStr) ? (Number(statsVal.today) || 0) : 0;
+              const totalRequests = statsVal ? (Number(statsVal.total) || 0) : 0;
+              devices.push({
+                machine_id: key.name,
+                ...val,
+                last_seen: Math.max(val.last_seen || 0, seenTs),
+                residential_sub_url: resUrl,
+                today_requests: todayRequests,
+                total_requests: totalRequests,
+              });
             }
           }
           return Response.json({ success: true, data: devices }, { headers: corsHeaders });
@@ -456,8 +501,11 @@ export default {
 
         if (url.pathname === "/api/admin/delete" && request.method === "POST") {
           const body = await request.json();
-          await env.AUTH_DB.delete(body.machine_id);
-          await env.AUTH_DB.delete("seen:" + body.machine_id);
+          await Promise.all([
+            env.AUTH_DB.delete(body.machine_id),
+            env.AUTH_DB.delete("seen:" + body.machine_id),
+            env.AUTH_DB.delete("stats:" + body.machine_id),
+          ]);
           return Response.json({ success: true }, { headers: corsHeaders });
         }
       } catch (e) {
